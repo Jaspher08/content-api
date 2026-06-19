@@ -1,0 +1,254 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Content API — Serverless REST API built with Python, AWS Lambda,
+  API Gateway, and DynamoDB. Demonstrates JWT auth, Pydantic v2 validation,
+  and multi-function SAM architecture.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  JwtSecret:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /content-api/jwt-secret
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+        ARTICLES_TABLE: !Ref ArticlesTable
+        CATEGORIES_TABLE: !Ref CategoriesTable
+        USERS_TABLE: !Ref UsersTable
+        JWT_SECRET: !Ref JwtSecret
+
+Resources:
+
+  # ── API GATEWAY ─────────────────────────────────────────────────────────────
+
+  ContentApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: !Ref Stage
+      Description: Content API
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [GET, POST, PUT, DELETE, OPTIONS]
+        AllowHeaders: [Content-Type, Authorization]
+
+  # ── DYNAMODB TABLES ─────────────────────────────────────────────────────────
+
+  ArticlesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${Stage}-content-articles"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: category_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: category-index
+          KeySchema:
+            - AttributeName: category_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  CategoriesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${Stage}-content-categories"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${Stage}-content-users"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: email-index
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  # ── IAM ROLE (shared) ───────────────────────────────────────────────────────
+
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${Stage}-content-api-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  - !GetAtt ArticlesTable.Arn
+                  - !GetAtt CategoriesTable.Arn
+                  - !GetAtt UsersTable.Arn
+                  - !Sub "${ArticlesTable.Arn}/index/*"
+                  - !Sub "${CategoriesTable.Arn}/index/*"
+                  - !Sub "${UsersTable.Arn}/index/*"
+
+  # ── LAMBDA FUNCTIONS ────────────────────────────────────────────────────────
+
+  AuthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Stage}-content-auth"
+      CodeUri: src/auth/
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaRole.Arn
+      Description: User registration and login — returns JWT
+      Events:
+        Register:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /auth/register
+            Method: POST
+        Login:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /auth/login
+            Method: POST
+
+  ArticlesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Stage}-content-articles"
+      CodeUri: src/articles/
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaRole.Arn
+      Description: CRUD for articles — protected by JWT
+      Events:
+        List:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /articles
+            Method: GET
+        Create:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /articles
+            Method: POST
+        Get:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /articles/{id}
+            Method: GET
+        Update:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /articles/{id}
+            Method: PUT
+        Delete:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /articles/{id}
+            Method: DELETE
+
+  CategoriesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${Stage}-content-categories"
+      CodeUri: src/categories/
+      Handler: handler.lambda_handler
+      Role: !GetAtt LambdaRole.Arn
+      Description: CRUD for categories — protected by JWT
+      Events:
+        List:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /categories
+            Method: GET
+        Create:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /categories
+            Method: POST
+        Get:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /categories/{id}
+            Method: GET
+        Update:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /categories/{id}
+            Method: PUT
+        Delete:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ContentApi
+            Path: /categories/{id}
+            Method: DELETE
+
+# ── OUTPUTS ──────────────────────────────────────────────────────────────────
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint
+    Value: !Sub "https://${ContentApi}.execute-api.${AWS::Region}.amazonaws.com/${Stage}"
+  ArticlesTable:
+    Value: !Ref ArticlesTable
+  CategoriesTable:
+    Value: !Ref CategoriesTable

@@ -1,0 +1,9 @@
+.aws-sam/
+__pycache__/
+*.pyc
+*.pyo
+.env
+.env.*
+*.egg-info/
+dist/
+.DS_Store
